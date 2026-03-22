@@ -9,13 +9,14 @@ D_MODEL = 16
 N_HEADS = 2
 HEAD_DIM = D_MODEL // N_HEADS
 N_LAYERS = 1
-BLOCK_SIZE = 10
+BLOCK_SIZE = 8  # 4 vision + 1 instruction + 3 actions
 FFN_HIDDEN = 32
 N_ACTIONS = 4
-MAX_ACTIONS = 5
+MAX_ACTIONS = 3
 LR = 3e-3
 BATCH_SIZE = 4
-TRAIN_STEPS = 3000
+TRAIN_STEPS = 2000
+WARMUP_STEPS = 100
 
 ENTITY_ORDER = ["B", "R", "G", "Y"]  # agent, red, green, yellow
 COLOR_MAP = {"red": 0, "green": 1, "yellow": 2}
@@ -450,24 +451,46 @@ def get_all_params(params):
 
 
 class Adam:
-    def __init__(self, params, lr=3e-3, beta1=0.9, beta2=0.999, eps=1e-8):
+    def __init__(
+        self,
+        params,
+        lr=3e-3,
+        beta1=0.9,
+        beta2=0.999,
+        eps=1e-8,
+        warmup_steps=0,
+        total_steps=1,
+    ):
         self.params = params
-        self.lr = lr
+        self.base_lr = lr
         self.beta1 = beta1
         self.beta2 = beta2
         self.eps = eps
         self.t = 0
+        self.warmup_steps = warmup_steps
+        self.total_steps = total_steps
         self.m = [0.0] * len(params)
         self.v = [0.0] * len(params)
 
+    def _get_lr(self):
+        if self.t < self.warmup_steps:
+            return self.base_lr * self.t / max(1, self.warmup_steps)
+        # Cosine decay from base_lr to base_lr/10
+        progress = (self.t - self.warmup_steps) / max(
+            1, self.total_steps - self.warmup_steps
+        )
+        progress = min(progress, 1.0)
+        return self.base_lr * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * progress)))
+
     def step(self):
         self.t += 1
+        lr = self._get_lr()
         for i, p in enumerate(self.params):
             self.m[i] = self.beta1 * self.m[i] + (1 - self.beta1) * p.grad
             self.v[i] = self.beta2 * self.v[i] + (1 - self.beta2) * p.grad**2
             m_hat = self.m[i] / (1 - self.beta1**self.t)
             v_hat = self.v[i] / (1 - self.beta2**self.t)
-            p.data -= self.lr * m_hat / (math.sqrt(v_hat) + self.eps)
+            p.data -= lr * m_hat / (math.sqrt(v_hat) + self.eps)
             p.grad = 0.0
 
 
@@ -475,7 +498,7 @@ class Adam:
 
 
 def evaluate(data, params, n=100):
-    """Evaluate on n examples. Returns (first_action_acc, full_seq_acc)."""
+    """Evaluate with teacher forcing. Returns (first_action_acc, full_seq_acc)."""
     first_correct = 0
     full_correct = 0
     n = min(n, len(data))
@@ -492,25 +515,46 @@ def evaluate(data, params, n=100):
     return first_correct / n, full_correct / n
 
 
+def evaluate_autoregressive(data, params, n=50):
+    """Evaluate autoregressively (matches inference). Returns full_seq_acc."""
+    correct = 0
+    n = min(n, len(data))
+    for i in range(n):
+        entities, instr, actions, grid = data[i]
+        predicted = []
+        for step in range(len(actions)):
+            seq = make_sequence(entities, instr, predicted, params)
+            seq = transformer_block(seq, params)
+            pos = 4 + step
+            logits = linear(seq[pos], params["head_W"], params["head_b"])
+            action = max(range(N_ACTIONS), key=lambda a: logits[a].data)
+            predicted.append(action)
+        if predicted == actions:
+            correct += 1
+    return correct / n
+
+
 def train(params, train_data, eval_data):
     """Train for TRAIN_STEPS steps with mini-batch gradient accumulation."""
     all_params = get_all_params(params)
-    optimizer = Adam(all_params, lr=LR)
+    optimizer = Adam(
+        all_params, lr=LR, warmup_steps=WARMUP_STEPS, total_steps=TRAIN_STEPS
+    )
 
     print(f"Parameters: {len(all_params)}")
     print(f"Training examples: {len(train_data)}, eval examples: {len(eval_data)}")
-    print(f"Batch size: {BATCH_SIZE}")
+    print(
+        f"Batch size: {BATCH_SIZE}, LR: {LR} (warmup {WARMUP_STEPS} steps, cosine decay)"
+    )
     print()
 
     for step in range(TRAIN_STEPS):
-        # Accumulate gradients over mini-batch
         batch_loss = 0.0
         batch = random.choices(train_data, k=BATCH_SIZE)
         for entities, instr, actions, _ in batch:
             loss, _ = forward(entities, instr, actions, params)
             loss.backward()
             batch_loss += loss.data
-        # Scale gradients by 1/batch_size
         for p in all_params:
             p.grad /= BATCH_SIZE
         optimizer.step()
@@ -518,10 +562,14 @@ def train(params, train_data, eval_data):
 
         if step % 250 == 0 or step == TRAIN_STEPS - 1:
             first_acc, full_acc = evaluate(eval_data, params)
-            print(
+            msg = (
                 f"step {step:4d} | loss {batch_loss:.4f} | "
-                f"first_acc {first_acc:.2f} | full_acc {full_acc:.2f}"
+                f"first {first_acc:.2f} | full(tf) {full_acc:.2f}"
             )
+            if step % 500 == 0 or step == TRAIN_STEPS - 1:
+                ar_acc = evaluate_autoregressive(eval_data, params)
+                msg += f" | full(ar) {ar_acc:.2f}"
+            print(msg)
 
     return params
 
@@ -530,7 +578,7 @@ def train(params, train_data, eval_data):
 
 
 def predict_actions(grid_str, instruction, params, max_steps=MAX_ACTIONS):
-    """Autoregressively predict actions for a given grid and instruction."""
+    """Autoregressively predict actions."""
     entities = grid_to_entities(grid_str)
     color = instruction.replace("go to ", "")
     instr_idx = COLOR_MAP[color]
