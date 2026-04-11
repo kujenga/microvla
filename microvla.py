@@ -2,6 +2,7 @@
 
 import math
 import random
+from typing import Callable, NamedTuple, TypedDict, cast
 
 # --- Constants ---
 
@@ -148,22 +149,33 @@ class Value:
 
 # Data Loading
 
+type Entities = list[tuple[float, float]]
 
-def grid_to_entities(grid_str):
+
+def grid_to_entities(grid_str: str) -> Entities:
     """Extract entity positions from grid as normalized (row, col) pairs.
     Returns 4 entities: [agent, red, green, yellow], each [row, col] in [0,1]."""
-    positions = {}
+    positions: dict[str, tuple[float, float]] = {}
     for r in range(8):
         for c in range(8):
             ch = grid_str[r * 8 + c]
             if ch in ENTITY_ORDER:
                 positions[ch] = (r / 7.0, c / 7.0)
-    return [list(positions.get(e, (0.0, 0.0))) for e in ENTITY_ORDER]
+    return [positions.get(e, (0.0, 0.0)) for e in ENTITY_ORDER]
 
 
-def load_dataset(path="dataset.txt"):
+class Example(NamedTuple):
+    entities: Entities
+    color: int
+    action_indices: list[int]
+    grid_str: str
+
+
+def load_dataset(
+    path="dataset.txt",
+) -> list[Example]:
     """Load dataset, filter to sequences with <= MAX_ACTIONS actions."""
-    data = []
+    data: list[Example] = []
     with open(path) as f:
         for line in f:
             line = line.strip()
@@ -180,11 +192,11 @@ def load_dataset(path="dataset.txt"):
             if color not in COLOR_MAP:
                 continue
             action_indices = [ACTION_MAP[a] for a in actions_str]
-            data.append((entities, COLOR_MAP[color], action_indices, grid_str))
+            data.append(Example(entities, COLOR_MAP[color], action_indices, grid_str))
     return data
 
 
-def print_grid(grid_str, label=""):
+def print_grid(grid_str: str, label: str = ""):
     """Pretty-print an 8x8 grid."""
     if label:
         print(label)
@@ -196,7 +208,7 @@ def print_grid(grid_str, label=""):
 # Model Helpers
 
 
-def dot(xs, ys):
+def dot(xs: list[Value], ys: list[Value]) -> Value:
     """Fused dot product: sum(x*y for x,y in zip(xs,ys)). Creates fewer intermediate nodes."""
     children = list(xs) + list(ys)
     data = sum(x.data * y.data for x, y in zip(xs, ys))
@@ -211,12 +223,12 @@ def dot(xs, ys):
     return out
 
 
-def linear(x, W, b):
+def linear(x: list[Value], W: list[list[Value]], b: list[Value]) -> list[Value]:
     """x: [in], W: [out][in], b: [out] -> [out], all Value lists."""
     return [dot(x, W[i]) + b[i] for i in range(len(W))]
 
 
-def softmax(logits):
+def softmax(logits: list[Value]) -> list[Value]:
     """logits: [n] Values -> [n] Values."""
     max_val = max(v.data for v in logits)
     exps = [(v - max_val).exp() for v in logits]
@@ -226,7 +238,7 @@ def softmax(logits):
     return [e / total for e in exps]
 
 
-def rmsnorm(x, gamma):
+def rmsnorm(x: list[Value], gamma: list[Value]) -> list[Value]:
     """RMSNorm: x: [d] Values, gamma: [d] Values -> [d] Values."""
     sq_mean = x[0] * x[0]
     for v in x[1:]:
@@ -236,7 +248,7 @@ def rmsnorm(x, gamma):
     return [gamma[i] * x[i] / rms for i in range(len(x))]
 
 
-def cross_entropy_loss(logits, target_idx):
+def cross_entropy_loss(logits: list[Value], target_idx: int) -> Value:
     """logits: [n] Values, target: int -> scalar Value loss."""
     max_val = max(v.data for v in logits)
     shifted = [v - max_val for v in logits]
@@ -250,9 +262,54 @@ def cross_entropy_loss(logits, target_idx):
 # Tokenizer & Sequence Assembly
 
 
-def make_sequence(entities, instruction_idx, action_indices, params):
-    """Build token sequence: 4 vision + 1 instruction + N action tokens."""
-    tokens = []
+class Params(TypedDict):
+    # Vision encoder
+    vis_W: list[list[Value]]
+    vis_b: list[Value]
+    entity_emb: list[list[Value]]
+    # Token embeddings
+    instr_emb: list[list[Value]]
+    act_emb: list[list[Value]]
+    pos_emb: list[list[Value]]
+    mod_emb: list[list[Value]]
+    # Attention
+    Wq: list[list[Value]]
+    Wk: list[list[Value]]
+    Wv: list[list[Value]]
+    Wo: list[list[Value]]
+    bq: list[Value]
+    bk: list[Value]
+    bv: list[Value]
+    bo: list[Value]
+    # Transformer block norms
+    norm1: list[Value]
+    norm2: list[Value]
+    # FFN
+    ffn_W1: list[list[Value]]
+    ffn_b1: list[Value]
+    ffn_W2: list[list[Value]]
+    ffn_b2: list[Value]
+    # Output head
+    head_W: list[list[Value]]
+    head_b: list[Value]
+
+
+def make_sequence(
+    entities: Entities,
+    instruction_idx: int,
+    action_indices: list[int],
+    params: Params,
+) -> list[list[Value]]:
+    """
+    Build token sequence: 4 vision + 1 instruction + N action tokens.
+
+    :param entities: List of 4 entity positions (agent, R, G, Y)
+    :param instruction_idx: Index of the instruction token
+    :param action_indices: List of action token indices
+    :param params: Model parameters
+    :return: List of token sequences
+    """
+    tokens: list[list[Value]] = []
 
     # Vision tokens: 4 entities (agent, R, G, Y), each (row, col) -> linear(2, d_model)
     for i, entity in enumerate(entities):
@@ -270,18 +327,18 @@ def make_sequence(entities, instruction_idx, action_indices, params):
         tokens.append([params["act_emb"][ai][d] for d in range(D_MODEL)])
 
     # Add positional and modality embeddings
-    seq = []
+    seq: list[list[Value]] = []
     for i, tok in enumerate(tokens):
         if i < 4:
-            mod = 0
+            mod = 0  # vision
         elif i == 4:
-            mod = 1
+            mod = 1  # instruction
         else:
-            mod = 2
-        out = []
-        for d in range(D_MODEL):
-            v = tok[d] + params["pos_emb"][i][d] + params["mod_emb"][mod][d]
-            out.append(v)
+            mod = 2  # action
+        out = [
+            tok[d] + params["pos_emb"][i][d] + params["mod_emb"][mod][d]
+            for d in range(D_MODEL)
+        ]
         seq.append(out)
     return seq
 
@@ -289,7 +346,7 @@ def make_sequence(entities, instruction_idx, action_indices, params):
 # Attention & Transformer
 
 
-def attention(seq, params):
+def attention(seq: list[list[Value]], params: Params) -> list[list[Value]]:
     """Multi-head causal self-attention. seq: [T][d_model] -> [T][d_model]."""
     T = len(seq)
     Wq, Wk, Wv, Wo = params["Wq"], params["Wk"], params["Wv"], params["Wo"]
@@ -321,23 +378,27 @@ def attention(seq, params):
     return [linear(head_outs[t], Wo, bo) for t in range(T)]
 
 
-def ffn(x, W1, b1, W2, b2):
+def ffn(
+    x: list[Value],
+    W1: list[list[Value]],
+    b1: list[Value],
+    W2: list[list[Value]],
+    b2: list[Value],
+) -> list[Value]:
     """FFN: linear -> relu -> linear."""
     hidden = linear(x, W1, b1)
     hidden = [h.relu() for h in hidden]
     return linear(hidden, W2, b2)
 
 
-def transformer_block(seq, params):
+def transformer_block(seq: list[list[Value]], params: Params) -> list[list[Value]]:
     """Pre-norm transformer: rmsnorm -> attn -> residual -> rmsnorm -> ffn -> residual."""
     T = len(seq)
 
     normed = [rmsnorm(seq[t], params["norm1"]) for t in range(T)]
     attn_out = attention(normed, params)
 
-    mid = []
-    for t in range(T):
-        mid.append([seq[t][d] + attn_out[t][d] for d in range(D_MODEL)])
+    mid = [[seq[t][d] + attn_out[t][d] for d in range(D_MODEL)] for t in range(T)]
 
     out = []
     for t in range(T):
@@ -357,7 +418,12 @@ def transformer_block(seq, params):
 # Forward Pass
 
 
-def forward(entities, instruction_idx, action_indices, params):
+def forward(
+    entities: Entities,
+    instruction_idx: int,
+    action_indices: list[int],
+    params: Params,
+) -> tuple[Value, list[list[Value]]]:
     """Full forward pass. Returns (loss, logits_list)."""
     seq = make_sequence(entities, instruction_idx, action_indices, params)
     seq = transformer_block(seq, params)
@@ -379,71 +445,68 @@ def forward(entities, instruction_idx, action_indices, params):
 # Parameter Initialization
 
 
-def make_param(val=0.0):
-    return Value(val)
+def make_matrix(
+    rows: int, cols: int, init_fn: Callable[[], float]
+) -> list[list[Value]]:
+    return [[Value(init_fn()) for _ in range(cols)] for _ in range(rows)]
 
 
-def make_matrix(rows, cols, init_fn):
-    return [[make_param(init_fn()) for _ in range(cols)] for _ in range(rows)]
+def make_vec(size: int, val: float = 0.0) -> list[Value]:
+    return [Value(val) for _ in range(size)]
 
 
-def make_vec(size, val=0.0):
-    return [make_param(val) for _ in range(size)]
-
-
-def init_params():
+def init_params() -> Params:
     """Initialize all model parameters."""
-    p = {}
-
     xavier_vis = math.sqrt(2.0 / (2 + D_MODEL))
-    p["vis_W"] = make_matrix(D_MODEL, 2, lambda: random.gauss(0, xavier_vis))
-    p["vis_b"] = make_vec(D_MODEL)
-    p["entity_emb"] = make_matrix(4, D_MODEL, lambda: random.gauss(0, 0.1))
-
-    p["instr_emb"] = make_matrix(3, D_MODEL, lambda: random.gauss(0, 0.1))
-    p["act_emb"] = make_matrix(N_ACTIONS, D_MODEL, lambda: random.gauss(0, 0.1))
-    p["pos_emb"] = make_matrix(BLOCK_SIZE, D_MODEL, lambda: random.gauss(0, 0.1))
-    p["mod_emb"] = make_matrix(3, D_MODEL, lambda: random.gauss(0, 0.1))
-
     xavier_attn = math.sqrt(2.0 / (D_MODEL + D_MODEL))
-    p["Wq"] = make_matrix(D_MODEL, D_MODEL, lambda: random.gauss(0, xavier_attn))
-    p["Wk"] = make_matrix(D_MODEL, D_MODEL, lambda: random.gauss(0, xavier_attn))
-    p["Wv"] = make_matrix(D_MODEL, D_MODEL, lambda: random.gauss(0, xavier_attn))
-    p["Wo"] = make_matrix(D_MODEL, D_MODEL, lambda: random.gauss(0, xavier_attn))
-    p["bq"] = make_vec(D_MODEL)
-    p["bk"] = make_vec(D_MODEL)
-    p["bv"] = make_vec(D_MODEL)
-    p["bo"] = make_vec(D_MODEL)
-
-    p["norm1"] = make_vec(D_MODEL, 1.0)
-    p["norm2"] = make_vec(D_MODEL, 1.0)
-
     he_ffn = math.sqrt(2.0 / D_MODEL)
     xavier_ffn = math.sqrt(2.0 / (FFN_HIDDEN + D_MODEL))
-    p["ffn_W1"] = make_matrix(FFN_HIDDEN, D_MODEL, lambda: random.gauss(0, he_ffn))
-    p["ffn_b1"] = make_vec(FFN_HIDDEN)
-    p["ffn_W2"] = make_matrix(D_MODEL, FFN_HIDDEN, lambda: random.gauss(0, xavier_ffn))
-    p["ffn_b2"] = make_vec(D_MODEL)
-
     xavier_head = math.sqrt(2.0 / (D_MODEL + N_ACTIONS))
-    p["head_W"] = make_matrix(N_ACTIONS, D_MODEL, lambda: random.gauss(0, xavier_head))
-    p["head_b"] = make_vec(N_ACTIONS)
 
-    return p
+    return Params(
+        # Vision encoder
+        vis_W=make_matrix(D_MODEL, 2, lambda: random.gauss(0, xavier_vis)),
+        vis_b=make_vec(D_MODEL),
+        entity_emb=make_matrix(4, D_MODEL, lambda: random.gauss(0, 0.1)),
+        # Token embeddings
+        instr_emb=make_matrix(3, D_MODEL, lambda: random.gauss(0, 0.1)),
+        act_emb=make_matrix(N_ACTIONS, D_MODEL, lambda: random.gauss(0, 0.1)),
+        pos_emb=make_matrix(BLOCK_SIZE, D_MODEL, lambda: random.gauss(0, 0.1)),
+        mod_emb=make_matrix(3, D_MODEL, lambda: random.gauss(0, 0.1)),
+        # Attention
+        Wq=make_matrix(D_MODEL, D_MODEL, lambda: random.gauss(0, xavier_attn)),
+        Wk=make_matrix(D_MODEL, D_MODEL, lambda: random.gauss(0, xavier_attn)),
+        Wv=make_matrix(D_MODEL, D_MODEL, lambda: random.gauss(0, xavier_attn)),
+        Wo=make_matrix(D_MODEL, D_MODEL, lambda: random.gauss(0, xavier_attn)),
+        bq=make_vec(D_MODEL),
+        bk=make_vec(D_MODEL),
+        bv=make_vec(D_MODEL),
+        bo=make_vec(D_MODEL),
+        # Transformer block norms
+        norm1=make_vec(D_MODEL, 1.0),
+        norm2=make_vec(D_MODEL, 1.0),
+        # FFN
+        ffn_W1=make_matrix(FFN_HIDDEN, D_MODEL, lambda: random.gauss(0, he_ffn)),
+        ffn_b1=make_vec(FFN_HIDDEN),
+        ffn_W2=make_matrix(D_MODEL, FFN_HIDDEN, lambda: random.gauss(0, xavier_ffn)),
+        ffn_b2=make_vec(D_MODEL),
+        # Output head
+        head_W=make_matrix(N_ACTIONS, D_MODEL, lambda: random.gauss(0, xavier_head)),
+        head_b=make_vec(N_ACTIONS),
+    )
 
 
-def get_all_params(params):
+def get_all_params(params: Params) -> list[Value]:
     """Flatten all parameters into a single list."""
-    all_p = []
-    for key, val in params.items():
-        if isinstance(val, list):
-            if isinstance(val[0], list):
-                for row in val:
-                    all_p.extend(row)
-            else:
-                all_p.extend(val)
+    all_p: list[Value] = []
+    for val in params.values():
+        assert isinstance(val, list)
+        if isinstance(val[0], list):
+            for row in val:
+                assert isinstance(row, list)
+                all_p.extend(cast(list[Value], row))
         else:
-            all_p.append(val)
+            all_p.extend(cast(list[Value], val))
     return all_p
 
 
@@ -453,13 +516,13 @@ def get_all_params(params):
 class Adam:
     def __init__(
         self,
-        params,
-        lr=3e-3,
-        beta1=0.9,
-        beta2=0.999,
-        eps=1e-8,
-        warmup_steps=0,
-        total_steps=1,
+        params: list[Value],
+        lr: float = 3e-3,
+        beta1: float = 0.9,
+        beta2: float = 0.999,
+        eps: float = 1e-8,
+        warmup_steps: int = 0,
+        total_steps: int = 1,
     ):
         self.params = params
         self.base_lr = lr
@@ -472,7 +535,7 @@ class Adam:
         self.m = [0.0] * len(params)
         self.v = [0.0] * len(params)
 
-    def _get_lr(self):
+    def _get_lr(self) -> float:
         if self.t < self.warmup_steps:
             return self.base_lr * self.t / max(1, self.warmup_steps)
         # Cosine decay from base_lr to base_lr/10
@@ -497,7 +560,7 @@ class Adam:
 # Training
 
 
-def evaluate(data, params, n=100):
+def evaluate(data: list[Example], params: Params, n: int = 100) -> tuple[float, float]:
     """Evaluate with teacher forcing. Returns (first_action_acc, full_seq_acc)."""
     first_correct = 0
     full_correct = 0
@@ -515,12 +578,12 @@ def evaluate(data, params, n=100):
     return first_correct / n, full_correct / n
 
 
-def evaluate_autoregressive(data, params, n=50):
+def evaluate_autoregressive(data: list[Example], params: Params, n: int = 50) -> float:
     """Evaluate autoregressively (matches inference). Returns full_seq_acc."""
     correct = 0
     n = min(n, len(data))
     for i in range(n):
-        entities, instr, actions, grid = data[i]
+        entities, instr, actions, _grid = data[i]
         predicted = []
         for step in range(len(actions)):
             seq = make_sequence(entities, instr, predicted, params)
@@ -534,7 +597,9 @@ def evaluate_autoregressive(data, params, n=50):
     return correct / n
 
 
-def train(params, train_data, eval_data):
+def train(
+    params: Params, train_data: list[Example], eval_data: list[Example]
+) -> Params:
     """Train for TRAIN_STEPS steps with mini-batch gradient accumulation."""
     all_params = get_all_params(params)
     optimizer = Adam(
@@ -577,7 +642,9 @@ def train(params, train_data, eval_data):
 # Inference & Demo
 
 
-def predict_actions(grid_str, instruction, params, max_steps=MAX_ACTIONS):
+def predict_actions(
+    grid_str: str, instruction: str, params: Params, max_steps: int = MAX_ACTIONS
+) -> list[int]:
     """Autoregressively predict actions."""
     entities = grid_to_entities(grid_str)
     color = instruction.replace("go to ", "")
@@ -595,7 +662,9 @@ def predict_actions(grid_str, instruction, params, max_steps=MAX_ACTIONS):
     return predicted
 
 
-def step_grid(grid_str, pos, action_char):
+def step_grid(
+    grid_str: str, pos: tuple[int, int], action_char: str
+) -> tuple[str, tuple[int, int]]:
     """Move agent on grid, return new grid string and new position."""
     dr, dc = ACTION_DELTAS[action_char]
     nr, nc = pos[0] + dr, pos[1] + dc
@@ -609,13 +678,13 @@ def step_grid(grid_str, pos, action_char):
     return "".join(cells), (nr, nc)
 
 
-def find_agent(grid_str):
+def find_agent(grid_str: str) -> tuple[int, int]:
     """Find agent position in grid string."""
     idx = grid_str.index("B")
     return (idx // 8, idx % 8)
 
 
-def demo(params):
+def demo(params: Params):
     """Run inference on a few examples and visualize."""
     print("\n" + "=" * 40)
     print("INFERENCE DEMO")
